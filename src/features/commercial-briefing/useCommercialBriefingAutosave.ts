@@ -9,13 +9,20 @@ import type { CommercialBriefingDraft } from "./commercialBriefingDomain";
 import { sameCommercialDraft } from "./commercialBriefingPresentation";
 
 type SaveStatus = "saved" | "pending" | "saving" | "error" | "conflict" | "reloading";
+export type CommercialBriefingDraftAccess = {
+  load: typeof getCommercialBriefing;
+  save: typeof saveCommercialBriefing;
+};
+const defaultDraftAccess: CommercialBriefingDraftAccess = { load: getCommercialBriefing, save: saveCommercialBriefing };
 
 /**
  * Mounted once per record and authenticated user. At most one request is
  * active; edits made during a save are retained and sent in the next revision.
  * A failed or conflicting save pauses autosave until deliberate user action.
  */
-export function useCommercialBriefingAutosave(initial: PersistedCommercialBriefing, actorId: string) {
+export function useCommercialBriefingAutosave(
+  initial: PersistedCommercialBriefing, actorId: string, access = defaultDraftAccess,
+) {
   const [record, setRecord] = useState(initial);
   const [draft, setDraft] = useState(initial.draft);
   const [status, setStatus] = useState<SaveStatus>("saved");
@@ -60,7 +67,7 @@ export function useCommercialBriefingAutosave(initial: PersistedCommercialBriefi
     changeStatus("saving");
     setError("");
     try {
-      const result = await saveCommercialBriefing({
+      const result = await access.save({
         id: base.id,
         expectedRevision: base.revision,
         draft: snapshot,
@@ -79,7 +86,7 @@ export function useCommercialBriefingAutosave(initial: PersistedCommercialBriefi
     } finally {
       busy.current = false;
     }
-  }, [editable, changeStatus]);
+  }, [editable, changeStatus, access]);
 
   useEffect(() => {
     if (!editable || !dirty || status !== "pending") return;
@@ -93,7 +100,7 @@ export function useCommercialBriefingAutosave(initial: PersistedCommercialBriefi
     changeStatus("reloading");
     setError("");
     try {
-      const result = await getCommercialBriefing(recordRef.current.id);
+      const result = await access.load(recordRef.current.id);
       if (!active.current) return;
       if (!result) throw new CommercialBriefingRepositoryError("forbidden");
       recordRef.current = result;
@@ -110,7 +117,7 @@ export function useCommercialBriefingAutosave(initial: PersistedCommercialBriefi
     } finally {
       busy.current = false;
     }
-  }, [changeStatus]);
+  }, [changeStatus, access]);
 
   return { record, draft, editable, dirty, status, error, edit, save, reload };
 }

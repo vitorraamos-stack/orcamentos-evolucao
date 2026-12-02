@@ -16,7 +16,7 @@ import {
   listCommercialBriefings,
   type PersistedCommercialBriefing,
 } from "./commercialBriefingRepository";
-import { useCommercialBriefingAutosave } from "./useCommercialBriefingAutosave";
+import { useCommercialBriefingAutosave, type CommercialBriefingDraftAccess } from "./useCommercialBriefingAutosave";
 
 const EXIT_MESSAGE = "Existem alterações do briefing ainda não salvas. Sair mesmo assim?";
 const saveLabels = {
@@ -30,17 +30,23 @@ const saveLabels = {
 const safeError = (cause: unknown) => cause instanceof CommercialBriefingRepositoryError
   ? cause.message : "Não foi possível concluir a operação. Tente novamente.";
 
-export function BriefingEditor({ initial, actorId, onBack, backLabel = "Negociações", allowCancel = true }: {
+export function BriefingEditor({
+  initial, actorId, onBack, backLabel = "Negociações", allowCancel = true, access, embedded = false,
+}: {
   initial: PersistedCommercialBriefing;
   actorId: string;
   onBack?: () => void;
   backLabel?: string;
   allowCancel?: boolean;
+  access?: CommercialBriefingDraftAccess;
+  embedded?: boolean;
 }) {
-  const editor = useCommercialBriefingAutosave(initial, actorId);
+  const editor = useCommercialBriefingAutosave(initial, actorId, access);
   const { record, draft, editable, dirty, status } = editor;
   const [cancelling, setCancelling] = useState(false);
   const [cancelError, setCancelError] = useState("");
+  const [confirmExit, setConfirmExit] = useState(false);
+  const [confirmReload, setConfirmReload] = useState(false);
   const cancelInFlight = useRef(false);
   const busy = status === "saving" || status === "reloading" || cancelling;
   const needsGuard = dirty || busy;
@@ -51,6 +57,10 @@ export function BriefingEditor({ initial, actorId, onBack, backLabel = "Negocia�
 
   const back = () => {
     if (busy) return;
+    if (dirty && embedded) {
+      setConfirmExit(true);
+      return;
+    }
     if (!dirty || window.confirm(EXIT_MESSAGE)) onBack?.();
   };
   const cancel = async () => {
@@ -74,15 +84,22 @@ export function BriefingEditor({ initial, actorId, onBack, backLabel = "Negocia�
     {onBack && <Button type="button" variant="ghost" className="-ml-2" disabled={busy} onClick={back}>
       <ArrowLeft /> {backLabel}
     </Button>}
+    {confirmExit && <div role="alert" className="space-y-2 rounded-lg border p-3 text-sm">
+      <p>Voltar e descartar suas alterações ainda não salvas?</p>
+      <div className="flex flex-wrap gap-2">
+        <Button type="button" variant="outline" size="sm" onClick={() => setConfirmExit(false)}>Continuar editando</Button>
+        <Button type="button" variant="ghost" size="sm" disabled={busy} onClick={() => onBack?.()}>Voltar</Button>
+      </div>
+    </div>}
     <header className="space-y-1 rounded-xl bg-[#1C2935] p-3 text-white">
       <h2 className="break-words text-base font-semibold">{draft.clientName.trim() || "Nova negociação"}</h2>
       <p className="break-all text-xs text-white/75">Briefing {record.id.slice(0, 8)} · revisão {record.revision}</p>
     </header>
-    <div className="rounded-lg border bg-card p-3 text-xs space-y-1">
+    {!embedded && <div className="rounded-lg border bg-card p-3 text-xs space-y-1">
       <p className="break-all"><strong>Contato informado:</strong> {record.digisacContactId}</p>
       {record.digisacTicketId && <p className="break-all"><strong>Chamado informado:</strong> {record.digisacTicketId}</p>}
       <p className="text-muted-foreground">{record.contextVerifiedAt ? "Contexto verificado" : "Referência manual — não verificada pelo Digisac."}</p>
-    </div>
+    </div>}
     {!editable && <p className="rounded-lg border p-3 text-sm text-muted-foreground">
       {record.cancelledAt ? "Negociação cancelada." : record.osId ? "Negociação vinculada a uma OS." : "Negociação de outra consultora."} Somente leitura.
     </p>}
@@ -98,11 +115,22 @@ export function BriefingEditor({ initial, actorId, onBack, backLabel = "Negocia�
       <p>{editor.error}</p>
       <p className="text-muted-foreground">Sua edição permanece neste painel. Não será feita uma sobrescrita automática.</p>
       <Button type="button" variant="outline" size="sm" disabled={busy} onClick={() => {
-        if (!dirty || window.confirm("Recarregar a versão do servidor e descartar as alterações locais não salvas?"))
+        if (dirty && embedded) setConfirmReload(true);
+        else if (!dirty || window.confirm("Recarregar a versão do servidor e descartar as alterações locais não salvas?"))
           void editor.reload();
       }}><RefreshCw /> Recarregar versão salva</Button>
+      {confirmReload && <div className="space-y-2">
+        <p>O recarregamento descarta as alterações ainda não salvas.</p>
+        <div className="flex flex-wrap gap-2">
+          <Button type="button" variant="outline" size="sm" onClick={() => setConfirmReload(false)}>Manter edição</Button>
+          <Button type="button" variant="ghost" size="sm" onClick={() => {
+            setConfirmReload(false);
+            void editor.reload();
+          }}>Recarregar</Button>
+        </div>
+      </div>}
     </div>}
-    <CommercialBriefingPanel value={draft} onChange={editor.edit}
+    <CommercialBriefingPanel value={draft} onChange={editor.edit} embedded={embedded}
       readOnly={!editable || status === "reloading" || cancelling}
       saved={!dirty && status === "saved" && !record.cancelledAt} />
     <div className="space-y-2 border-t pt-3">

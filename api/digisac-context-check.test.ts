@@ -5,7 +5,7 @@ const mocks = vi.hoisted(() => ({
   auth: vi.fn(), profile: vi.fn(), access: vi.fn(),
   getContact: vi.fn(), getTicket: vi.fn(), getUser: vi.fn(),
   readerConfig: vi.fn(), select: vi.fn(), eq: vi.fn(), is: vi.fn(), or: vi.fn(), order: vi.fn(),
-  range: vi.fn(), limit: vi.fn(), in: vi.fn(), lt: vi.fn(), actorRpc: vi.fn(),
+  range: vi.fn(), limit: vi.fn(), in: vi.fn(), lt: vi.fn(), actorRpc: vi.fn(), ownedDraft: vi.fn(),
 }));
 vi.mock("@supabase/supabase-js", () => ({
   createClient: (url: string, key: string, options: unknown) => {
@@ -13,6 +13,7 @@ vi.mock("@supabase/supabase-js", () => ({
       mocks.readerConfig(url, key, options);
       const query = {
         eq: mocks.eq, is: mocks.is, or: mocks.or, order: mocks.order, in: mocks.in, lt: mocks.lt, range: mocks.range,
+        maybeSingle: mocks.ownedDraft,
         limit: (...args: [number, { referencedTable: string }?]) => {
           const result = mocks.limit(...args);
           return args[1] ? query : result;
@@ -203,6 +204,81 @@ describe("briefing status in the Digisac sidebar", () => {
     expect((await invoke(statusRequest)).status).toBe(503);
     mocks.getTicket.mockResolvedValueOnce({ id: "t-1", contactId: "another-contact", isOpen: true });
     expect((await invoke(statusRequest)).status).toBe(422);
+  });
+});
+
+describe("editing directly in the Digisac sidebar", () => {
+  const actorId = "10000000-0000-4000-8000-000000000019";
+  const context = { contactId: refs.contactId, ticketId: refs.ticketId };
+  const loadDraft = { ...context, action: "load_draft", id: creation.id };
+
+  beforeEach(() => {
+    mocks.auth.mockResolvedValue({ data: { user: { id: actorId } }, error: null });
+    mocks.ownedDraft.mockResolvedValue({ data: { id: creation.id }, error: null });
+  });
+
+  async function connect() {
+    const { status, payload } = await invoke({ ...statusRequest, embedSession: true });
+    expect(status).toBe(200);
+    expect(payload.session).toEqual({ actorId, token: expect.stringMatching(/^v1\./) });
+    expect(payload.session.token).not.toContain("fixture");
+    return "Digisac " + payload.session.token;
+  }
+
+  it.each(["consultor_vendas", "gerente"])("creates inside the panel using existing ownership and duplicate protection (%s)", async role => {
+    mocks.profile.mockResolvedValue({ data: { role }, error: null });
+    const credential = await connect();
+    expect(await invoke(creation, credential)).toEqual({
+      status: 200, payload: { ok: true, code: "BRIEFING_CREATED" },
+    });
+    expect(mocks.readerConfig).toHaveBeenLastCalledWith("https://example.invalid", "fixture-public-key",
+      expect.objectContaining({ global: { headers: { Authorization: "Bearer fixture" } } }));
+    expect(mocks.actorRpc).toHaveBeenCalledWith("commercial_briefing_create_for_digisac", {
+      p_contact_id: refs.contactId, p_ticket_id: refs.ticketId, p_id: creation.id, p_draft: storedDraft,
+    });
+    mocks.actorRpc.mockResolvedValueOnce({ data: null, error: null });
+    expect((await invoke(creation, credential)).payload.code).toBe("BRIEFING_EXISTS");
+  });
+
+  it("continues and saves the same record with revision checks and no permission to edit someone else's record", async () => {
+    const credential = await connect();
+    expect((await invoke(loadDraft, credential)).payload.code).toBe("BRIEFING_LOADED");
+    expect(mocks.eq).toHaveBeenCalledWith("consultant_id", actorId);
+    expect(mocks.eq).toHaveBeenCalledWith("digisac_ticket_id", refs.ticketId);
+    const save = { ...loadDraft, action: "save_draft", expectedRevision: 10, draft: storedDraft };
+    mocks.actorRpc.mockResolvedValueOnce({ data: { id: creation.id, revision: 11 }, error: null });
+    expect((await invoke(save, credential)).payload).toMatchObject({
+      code: "BRIEFING_SAVED", briefing: { id: creation.id, revision: 11 },
+    });
+    expect(mocks.actorRpc).toHaveBeenCalledWith("commercial_briefing_save", {
+      p_id: creation.id, p_expected_revision: 10, p_draft: storedDraft,
+    });
+    mocks.actorRpc.mockResolvedValueOnce({ data: null, error: { code: "40001" } });
+    expect((await invoke(save, credential)).status).toBe(409);
+    mocks.actorRpc.mockClear();
+    mocks.ownedDraft.mockResolvedValueOnce({ data: null, error: null });
+    expect((await invoke(save, credential)).status).toBe(404);
+    expect(mocks.actorRpc).not.toHaveBeenCalled();
+  });
+
+  it("rejects a changed attendance, consultation, another account, a modified credential, and an expired session", async () => {
+    const credential = await connect();
+    expect((await invoke({ ...creation, ticketId: "another" }, credential)).status).toBe(403);
+    expect((await invoke(consultation, credential)).status).toBe(403);
+    expect((await invoke({ ...statusRequest, embedSession: true }, credential)).status).toBe(403);
+    expect((await invoke(loadDraft, credential + "a")).status).toBe(401);
+    expect((await invoke(loadDraft)).status).toBe(403);
+    mocks.auth.mockResolvedValueOnce({ data: { user: { id: creation.id } }, error: null });
+    expect((await invoke(loadDraft, credential)).status).toBe(401);
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(Date.now() + 21 * 60 * 1000);
+      expect((await invoke(loadDraft, credential)).payload.code).toBe("EMBED_SESSION_EXPIRED");
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(mocks.ownedDraft).not.toHaveBeenCalled();
+    expect(mocks.actorRpc).not.toHaveBeenCalled();
   });
 });
 

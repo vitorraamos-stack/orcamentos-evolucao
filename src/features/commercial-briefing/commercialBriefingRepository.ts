@@ -41,12 +41,13 @@ export type PersistedCommercialBriefing = CommercialBriefingRecord & {
 };
 
 export class CommercialBriefingRepositoryError extends Error {
-  constructor(public readonly code: "conflict" | "forbidden" | "invalid" | "unavailable") {
+  constructor(public readonly code: "conflict" | "forbidden" | "invalid" | "unavailable" | "session") {
     super({
       conflict: "O briefing foi atualizado. Recarregue antes de salvar novamente.",
       forbidden: "Sem permissão para acessar ou alterar o briefing.",
       invalid: "Revise os dados do briefing.",
       unavailable: "Não foi possível acessar o briefing comercial.",
+      session: "Reconecte sua sessão do EvoluSystem para continuar.",
     }[code]);
     this.name = "CommercialBriefingRepositoryError";
   }

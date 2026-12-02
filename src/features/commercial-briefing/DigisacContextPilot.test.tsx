@@ -47,6 +47,16 @@ describe("briefing entry from the Digisac panel", () => {
     setPage({ hash });
     expect(renderToStaticMarkup(<DigisacContextPilot />)).toContain("Verificando sessão do EvoluSystem");
   });
+
+  it.each([false, true])("opens creation and resumption within the sidebar (draft=%s)", hasEditableDraft => {
+    setPage({ embedded: true });
+    const html = renderToStaticMarkup(<BriefingStatusActions status={{
+      hasBriefing: hasEditableDraft, hasEditableDraft, canConsult: false,
+    }} refs={{ contactId: "c-1", ticketId: "t-1" }} onOpenWorkspace={() => undefined} />);
+    expect(html).toMatch(new RegExp("<button[^>]*>" + (hasEditableDraft ? "Continuar briefing" : "Criar briefing") + "</button>"));
+    expect(html).not.toContain("target=");
+    expect(html).not.toContain("#criar?");
+  });
 });
 
 describe("consultation opened from Digisac", () => {

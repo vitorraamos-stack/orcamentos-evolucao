@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -6,11 +6,15 @@ import { supabase } from "@/lib/supabase";
 import { digisacDraftListSchema, type DigisacTicketReference } from "@shared/digisac/context";
 import CommercialBriefingPanel from "./CommercialBriefingPanel";
 import { BriefingEditor } from "./CommercialBriefingPage";
-import { getCommercialBriefing, type PersistedCommercialBriefing } from "./commercialBriefingRepository";
+import {
+  CommercialBriefingRepositoryError, getCommercialBriefing, parseCommercialBriefingRow, type PersistedCommercialBriefing,
+} from "./commercialBriefingRepository";
 import {
   commercialBriefingDraftSchema, emptyCommercialBriefing, type CommercialBriefingDraft,
 } from "./commercialBriefingDomain";
-import { messages, readErrorCode, requestDigisacContext, requestTimeout } from "./digisacContextRequest";
+import { sameCommercialDraft } from "./commercialBriefingPresentation";
+import type { CommercialBriefingDraftAccess } from "./useCommercialBriefingAutosave";
+import { messages, readErrorCode, requestDigisacContext, requestTimeout, type DigisacContextRequester } from "./digisacContextRequest";
 
 function creationError(code: string) {
   return code === "FORBIDDEN"
@@ -18,16 +22,18 @@ function creationError(code: string) {
     : messages[code];
 }
 
-function CreationForm({ refs, actorId, onRefresh }: {
+function CreationForm({ refs, request, onRefresh, onBack }: {
   refs: DigisacTicketReference;
-  actorId: string;
+  request: DigisacContextRequester;
   onRefresh: () => void;
+  onBack?: () => void;
 }) {
   const [draft, setDraft] = useState(emptyCommercialBriefing);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const [existing, setExisting] = useState(false);
-  const request = useRef<{ id: string; draft: CommercialBriefingDraft } | null>(null);
+  const [confirmExit, setConfirmExit] = useState(false);
+  const attempt = useRef<{ id: string; draft: CommercialBriefingDraft } | null>(null);
   const inFlight = useRef<AbortController | null>(null);
 
   useEffect(() => () => inFlight.current?.abort(), []);
@@ -41,21 +47,21 @@ function CreationForm({ refs, actorId, onRefresh }: {
       return;
     }
     // Retry uncertain responses with the original UUID and draft snapshot.
-    const pending = request.current ?? { id: crypto.randomUUID(), draft: parsed.data };
-    request.current = pending;
+    const pending = attempt.current ?? { id: crypto.randomUUID(), draft: parsed.data };
+    attempt.current = pending;
     const controller = new AbortController();
     inFlight.current = controller;
     setSaving(true);
     setError("");
     try {
       const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(requestTimeout)]);
-      const { ok, body } = await requestDigisacContext({ ...refs, ...pending, action: "create" }, signal, actorId);
+      const { ok, body } = await request({ ...refs, ...pending, action: "create" }, signal);
       if (controller.signal.aborted) return;
       if (ok && body?.code === "BRIEFING_CREATED") onRefresh();
       else if (ok && body?.code === "BRIEFING_EXISTS") setExisting(true);
       else {
         const code = readErrorCode(body?.code);
-        if (code === "BRIEFING_INVALID") request.current = null;
+        if (code === "BRIEFING_INVALID") attempt.current = null;
         setError(creationError(code));
       }
     } catch {
@@ -68,15 +74,29 @@ function CreationForm({ refs, actorId, onRefresh }: {
     }
   };
 
-  return <form className="space-y-4" onSubmit={event => void save(event)}>
-    <CommercialBriefingPanel value={draft} onChange={setDraft} readOnly={saving || request.current !== null} />
-    {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
-    {existing ? <>
-      <p role="status" className="text-sm">Já existe um rascunho neste atendimento. Abra o registro salvo para conferir os dados.</p>
-      <Button type="button" onClick={onRefresh}>Abrir rascunho existente</Button>
-    </> : <Button type="submit" disabled={saving}>
-      {saving ? "Salvando..." : request.current ? "Tentar salvar novamente" : "Salvar briefing"}
-    </Button>}
+  return <form className="min-w-0 space-y-4" onSubmit={event => void save(event)}>
+    {onBack && <Button type="button" variant="ghost" className="-ml-2" disabled={saving} onClick={() => {
+      if (sameCommercialDraft(draft, emptyCommercialBriefing())) onBack();
+      else setConfirmExit(true);
+    }}>Voltar ao briefing</Button>}
+    {confirmExit && <div role="alert" className="space-y-2 rounded-lg border p-3 text-sm">
+      <p>Voltar e descartar o preenchimento ainda não salvo?</p>
+      <div className="flex flex-wrap gap-2">
+        <Button type="button" size="sm" variant="outline" onClick={() => setConfirmExit(false)}>Continuar preenchendo</Button>
+        <Button type="button" size="sm" variant="ghost" disabled={saving} onClick={onBack}>Voltar</Button>
+      </div>
+    </div>}
+    <CommercialBriefingPanel value={draft} onChange={setDraft} readOnly={saving || attempt.current !== null}
+      embedded={Boolean(onBack)} />
+    <div className={onBack ? "sticky bottom-0 z-10 space-y-2 border-t bg-background py-3" : "space-y-2"}>
+      {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
+      {existing ? <>
+        <p role="status" className="text-sm">Já existe um rascunho neste atendimento. Abra o registro salvo para conferir os dados.</p>
+        <Button type="button" onClick={onRefresh}>Abrir rascunho existente</Button>
+      </> : <Button type="submit" disabled={saving} className={onBack ? "w-full" : undefined}>
+        {saving ? "Salvando..." : attempt.current ? "Tentar salvar novamente" : "Salvar briefing"}
+      </Button>}
+    </div>
   </form>;
 }
 
@@ -84,8 +104,8 @@ type DraftPage =
   | { drafts: ReturnType<typeof digisacDraftListSchema.parse>; hasMore: boolean }
   | { error: string };
 
-async function readEditableDraft(id: string, refs: DigisacTicketReference, actorId: string) {
-  const row = await getCommercialBriefing(id);
+async function readEditableDraft(id: string, refs: DigisacTicketReference, actorId: string, access?: CommercialBriefingDraftAccess) {
+  const row = await (access?.load ?? getCommercialBriefing)(id);
   if (row?.consultantId !== actorId || row.digisacContactId !== refs.contactId ||
       row.digisacTicketId !== refs.ticketId || row.cancelledAt || row.osId) {
     throw new Error("O rascunho não está mais disponível para edição.");
@@ -93,10 +113,31 @@ async function readEditableDraft(id: string, refs: DigisacTicketReference, actor
   return row;
 }
 
-function DigisacDraftWorkspace({ refs, actorId, startNew }: {
+function embeddedDraftAccess(request: DigisacContextRequester, refs: DigisacTicketReference): CommercialBriefingDraftAccess {
+  const readOrSave = async (operation: Parameters<DigisacContextRequester>[0], code: string) => {
+    const { ok, body } = await request(operation, AbortSignal.timeout(requestTimeout));
+    if (ok && body?.code === code) return parseCommercialBriefingRow(body.briefing);
+    switch (body?.code) {
+      case "BRIEFING_NOT_FOUND":
+      case "FORBIDDEN": throw new CommercialBriefingRepositoryError("forbidden");
+      case "BRIEFING_INVALID": throw new CommercialBriefingRepositoryError("invalid");
+      case "BRIEFING_CONFLICT": throw new CommercialBriefingRepositoryError("conflict");
+      case "EMBED_SESSION_EXPIRED": throw new CommercialBriefingRepositoryError("session");
+      default: throw new CommercialBriefingRepositoryError("unavailable");
+    }
+  };
+  return {
+    load: id => readOrSave({ ...refs, action: "load_draft", id }, "BRIEFING_LOADED"),
+    save: input => readOrSave({ ...refs, ...input, action: "save_draft" }, "BRIEFING_SAVED"),
+  };
+}
+
+export function DigisacDraftWorkspace({ refs, actorId, startNew, embeddedRequest, onBack }: {
   refs: DigisacTicketReference;
   actorId: string;
   startNew: boolean;
+  embeddedRequest?: DigisacContextRequester;
+  onBack?: () => void;
 }) {
   const [validationAttempt, setValidationAttempt] = useState(0);
   const [offset, setOffset] = useState(0);
@@ -105,13 +146,19 @@ function DigisacDraftWorkspace({ refs, actorId, startNew }: {
   const [opening, setOpening] = useState(false);
   const [openingError, setOpeningError] = useState("");
   const [creating, setCreating] = useState(startNew);
+  const standaloneRequest: DigisacContextRequester = useCallback(
+    (payload, signal) => requestDigisacContext(payload, signal, actorId),
+    [actorId],
+  );
+  const request = embeddedRequest ?? standaloneRequest;
+  const access = useMemo(() => embeddedRequest ? embeddedDraftAccess(embeddedRequest, refs) : undefined, [embeddedRequest, refs]);
 
   useEffect(() => {
     const controller = new AbortController();
     const load = async () => {
       try {
         const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(requestTimeout)]);
-        const { ok, body } = await requestDigisacContext({ ...refs, action: "prepare_create", offset }, signal, actorId);
+        const { ok, body } = await request({ ...refs, action: "prepare_create", offset }, signal);
         if (controller.signal.aborted) return;
         const drafts = digisacDraftListSchema.safeParse(body?.drafts);
         if (!ok || body?.code !== "BRIEFING_READY" || !drafts.success) {
@@ -120,7 +167,7 @@ function DigisacDraftWorkspace({ refs, actorId, startNew }: {
         }
         const hasMore = body.hasMore === true;
         if (offset === 0 && drafts.data.length === 1 && !hasMore) {
-          const draft = await readEditableDraft(drafts.data[0].id, refs, actorId);
+          const draft = await readEditableDraft(drafts.data[0].id, refs, actorId, access);
           if (controller.signal.aborted) return;
           setSelected(draft);
         }
@@ -131,7 +178,7 @@ function DigisacDraftWorkspace({ refs, actorId, startNew }: {
     };
     void load();
     return () => controller.abort();
-  }, [refs, actorId, offset, validationAttempt]);
+  }, [refs, actorId, offset, validationAttempt, request, access]);
 
   const refresh = (nextOffset = 0) => {
     setSelected(null);
@@ -147,7 +194,7 @@ function DigisacDraftWorkspace({ refs, actorId, startNew }: {
     setOpening(true);
     setOpeningError("");
     try {
-      setSelected(await readEditableDraft(id, refs, actorId));
+      setSelected(await readEditableDraft(id, refs, actorId, access));
     } catch {
       setOpeningError("O rascunho não está mais disponível para edição. Atualize a lista.");
     } finally {
@@ -156,9 +203,13 @@ function DigisacDraftWorkspace({ refs, actorId, startNew }: {
   };
 
   const hasChoices = page && "drafts" in page && (page.drafts.length > 1 || page.hasMore || offset > 0);
+  const showingCreation = creating && page && "drafts" in page && page.drafts.length === 0 && offset === 0;
 
   return <div className="space-y-4">
-    <section aria-label="Referências do atendimento" className="space-y-3 rounded-lg border p-3">
+    {onBack && !selected && !showingCreation && <Button type="button" variant="ghost" className="-ml-2" onClick={onBack}>
+      Voltar ao briefing
+    </Button>}
+    {!embeddedRequest && <section aria-label="Referências do atendimento" className="space-y-3 rounded-lg border p-3">
       <div className="space-y-1.5">
         <Label htmlFor="digisac-create-contact">ID do contato Digisac</Label>
         <Input id="digisac-create-contact" value={refs.contactId} readOnly />
@@ -167,9 +218,10 @@ function DigisacDraftWorkspace({ refs, actorId, startNew }: {
         <Label htmlFor="digisac-create-ticket">ID do chamado Digisac</Label>
         <Input id="digisac-create-ticket" value={refs.ticketId} readOnly />
       </div>
-    </section>
+    </section>}
     {selected ? <BriefingEditor key={selected.id} initial={selected} actorId={actorId} allowCancel={false}
-      onBack={hasChoices ? () => setSelected(null) : undefined} backLabel="Rascunhos do atendimento" />
+      embedded={Boolean(embeddedRequest)} access={access} onBack={hasChoices ? () => setSelected(null) : onBack}
+      backLabel={hasChoices ? "Rascunhos do atendimento" : "Voltar ao briefing"} />
       : !page ? <p role="status" className="text-sm">Buscando rascunhos do atendimento…</p>
       : "error" in page ? <div className="space-y-2">
         <p role="alert" className="text-sm text-destructive">{page.error}</p>
@@ -189,7 +241,7 @@ function DigisacDraftWorkspace({ refs, actorId, startNew }: {
           {openingError && <Button type="button" variant="outline" onClick={() => refresh()}>Atualizar lista</Button>}
         </div>
       </section>
-      : creating ? <CreationForm refs={refs} actorId={actorId} onRefresh={() => refresh()} />
+      : creating ? <CreationForm refs={refs} request={request} onRefresh={() => refresh()} onBack={onBack} />
       : <div className="space-y-2">
         <p className="text-sm">Nenhum rascunho disponível para este atendimento.</p>
         <Button type="button" onClick={() => setCreating(true)}>Criar briefing</Button>
