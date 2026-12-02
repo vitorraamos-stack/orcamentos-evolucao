@@ -64,7 +64,7 @@ export default async function handler(req: any, res: any) {
     const commercialAction = editingDraft || action === "briefing_status" || action === "prepare_create" || action === "create";
     const canEdit = isManager || ["consultor", "consultor_vendas"].includes(role);
     if (commercialAction ? !canEdit : !isManager) return reply(403, "FORBIDDEN");
-    if (grant && (!commercialAction || refs.contactId !== grant.contactId || refs.ticketId !== grant.ticketId ||
+    if (grant && ((!commercialAction && action !== "consult") || refs.contactId !== grant.contactId || refs.ticketId !== grant.ticketId ||
         ("embedSession" in refs && refs.embedSession))) {
       return reply(403, "FORBIDDEN");
     }
@@ -181,7 +181,7 @@ export default async function handler(req: any, res: any) {
       const historyOnly = refs.historyBefore !== undefined;
       let consultation = actor.from("commercial_briefings")
         .select(historyOnly ? historyColumns :
-          `draft, revision, cancelled_at, os_id, saves:commercial_briefing_revisions(occurred_at, actor_id), ${historyColumns}`)
+          `id, draft, revision, cancelled_at, os_id, saves:commercial_briefing_revisions(occurred_at, actor_id), ${historyColumns}`)
         .eq("digisac_contact_id", refs.contactId)
         .or(consultableTickets)
         .order("revision", { ascending: false, referencedTable: "history" })
@@ -214,6 +214,7 @@ export default async function handler(req: any, res: any) {
         });
       }
       const row = data[0] as {
+        id?: string;
         draft?: unknown;
         revision?: number;
         cancelled_at?: string | null;
@@ -250,6 +251,7 @@ export default async function handler(req: any, res: any) {
 
       const state = briefingState(row);
       return reply(200, "BRIEFING_FOUND", {
+        briefingId: row.id,
         briefing: { draft: row.draft, state },
         revision: row.revision,
         lastSavedAt: lastSave?.occurred_at ?? null,

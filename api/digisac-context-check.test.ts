@@ -261,10 +261,11 @@ describe("editing directly in the Digisac sidebar", () => {
     expect(mocks.actorRpc).not.toHaveBeenCalled();
   });
 
-  it("rejects a changed attendance, consultation, another account, a modified credential, and an expired session", async () => {
+  it("rejects a changed attendance, diagnostics, another account, a modified credential, and an expired session", async () => {
     const credential = await connect();
     expect((await invoke({ ...creation, ticketId: "another" }, credential)).status).toBe(403);
-    expect((await invoke(consultation, credential)).status).toBe(403);
+    expect((await invoke({ ...consultation, ticketId: "another" }, credential)).status).toBe(403);
+    expect((await invoke(refs, credential)).status).toBe(403);
     expect((await invoke({ ...statusRequest, embedSession: true }, credential)).status).toBe(403);
     expect((await invoke(loadDraft, credential + "a")).status).toBe(401);
     expect((await invoke(loadDraft)).status).toBe(403);
@@ -279,6 +280,33 @@ describe("editing directly in the Digisac sidebar", () => {
     }
     expect(mocks.ownedDraft).not.toHaveBeenCalled();
     expect(mocks.actorRpc).not.toHaveBeenCalled();
+  });
+
+  it("lets a manager read a briefing and its earlier revisions within the verified attendance", async () => {
+    const credential = await connect();
+    mocks.limit.mockResolvedValue({ data: [{ id: creation.id, revision: 4, draft: storedDraft }], error: null });
+    expect((await invoke(consultation, credential)).payload).toMatchObject({
+      code: "BRIEFING_FOUND", briefingId: creation.id, revision: 4, briefing: { draft: storedDraft },
+    });
+    const earlierPage = { ...consultation, briefingId: creation.id, historyBefore: 4 };
+    mocks.limit.mockResolvedValue({ data: [{ history: [] }], error: null });
+    expect((await invoke(earlierPage, credential)).payload).toEqual({
+      ok: true, code: "BRIEFING_HISTORY", history: { entries: [], nextBefore: null },
+    });
+    expect(mocks.lt).toHaveBeenCalledWith("history.revision", 4);
+    expect(mocks.eq).toHaveBeenCalledWith("id", creation.id);
+    expect(mocks.eq).toHaveBeenCalledWith("digisac_contact_id", refs.contactId);
+    expect(mocks.or).toHaveBeenCalledWith("digisac_ticket_id.eq.t-1,digisac_ticket_id.is.null");
+    expect(mocks.actorRpc).not.toHaveBeenCalled();
+  });
+
+  it("does not expose the briefing or its history with a consultant's panel session", async () => {
+    mocks.profile.mockResolvedValue({ data: { role: "consultor_vendas" }, error: null });
+    const credential = await connect();
+    mocks.select.mockClear();
+    expect((await invoke(consultation, credential)).status).toBe(403);
+    expect((await invoke({ ...consultation, historyBefore: 4 }, credential)).status).toBe(403);
+    expect(mocks.select).not.toHaveBeenCalled();
   });
 });
 
@@ -352,7 +380,7 @@ describe("manager-only Digisac briefing consultation", () => {
     expect(mocks.readerConfig).toHaveBeenCalledWith("https://example.invalid", "fixture-public-key",
       expect.objectContaining({ global: { headers: { Authorization: "Bearer fixture" } } }));
     expect(mocks.select).toHaveBeenCalledWith("commercial_briefings",
-      "draft, revision, cancelled_at, os_id, saves:commercial_briefing_revisions(occurred_at, actor_id), history:commercial_briefing_revisions(revision, occurred_at, event, actor_id, changed_fields)");
+      "id, draft, revision, cancelled_at, os_id, saves:commercial_briefing_revisions(occurred_at, actor_id), history:commercial_briefing_revisions(revision, occurred_at, event, actor_id, changed_fields)");
     expect(mocks.eq).toHaveBeenCalledWith("digisac_contact_id", refs.contactId);
     expect(mocks.in).toHaveBeenCalledWith("saves.event", ["CREATED", "SAVED"]);
     expect(mocks.order).toHaveBeenCalledWith("revision", { ascending: false, referencedTable: "saves" });

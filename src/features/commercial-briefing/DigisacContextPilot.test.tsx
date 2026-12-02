@@ -57,6 +57,17 @@ describe("briefing entry from the Digisac panel", () => {
     expect(html).not.toContain("target=");
     expect(html).not.toContain("#criar?");
   });
+
+  it("opens managerial consultation as a button within the sidebar", () => {
+    setPage({ embedded: true });
+    const html = renderToStaticMarkup(<BriefingStatusActions status={{
+      hasBriefing: true, hasEditableDraft: false, canConsult: true,
+    }} refs={{ contactId: "c-1", ticketId: "t-1" }}
+      onOpenWorkspace={() => undefined} onConsult={() => undefined} />);
+    expect(html).toMatch(/<button[^>]*>Consultar briefing<\/button>/);
+    expect(html).not.toContain("target=");
+    expect(html).not.toContain("#consultar?");
+  });
 });
 
 describe("consultation opened from Digisac", () => {
