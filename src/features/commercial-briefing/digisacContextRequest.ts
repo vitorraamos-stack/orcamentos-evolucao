@@ -15,9 +15,12 @@ export const messages: Record<string, string> = {
   DIGISAC_UNAVAILABLE: "Não foi possível ler uma das respostas do Digisac.",
   SERVER_CONFIG: "Configuração do servidor indisponível.",
   SERVER_UNAVAILABLE: "Não foi possível concluir a operação.",
-  POPUP_BLOCKED: "O navegador bloqueou a janela do EvoluSystem. Permita a abertura ou use o painel em nova aba.",
+  POPUP_BLOCKED: "O navegador bloqueou a janela de conexão ao EvoluSystem. Permita a abertura e tente novamente.",
   SESSION_CHANGED: "Sua sessão do EvoluSystem mudou. Reabra o formulário com a conta atual.",
+  EMBED_SESSION_EXPIRED: "Reconecte sua sessão do EvoluSystem para continuar. Os dados digitados permanecem no formulário.",
   BRIEFING_INVALID: "Revise os dados do briefing antes de salvar.",
+  BRIEFING_NOT_FOUND: "O rascunho não está mais disponível para edição.",
+  BRIEFING_CONFLICT: "O briefing foi atualizado. Recarregue antes de salvar novamente.",
 };
 
 export function readErrorCode(code: unknown) {
@@ -33,11 +36,21 @@ export async function requestDigisacContext(request: DigisacRequest, signal: Abo
   if (expectedActor && data.session.user.id !== expectedActor) {
     return { ok: false, body: { code: "SESSION_CHANGED" } };
   }
+  return requestWithAuthorization(request, signal, "Bearer " + data.session.access_token);
+}
+
+export function requestEmbeddedDigisacContext(request: DigisacRequest, signal: AbortSignal, token: string) {
+  return requestWithAuthorization(request, signal, "Digisac " + token);
+}
+
+export type DigisacContextRequester = (request: DigisacRequest, signal: AbortSignal) => ReturnType<typeof requestDigisacContext>;
+
+async function requestWithAuthorization(request: DigisacRequest, signal: AbortSignal, authorization: string) {
   const response = await fetch("/api/digisac-context-check", {
     method: "POST",
     cache: "no-store",
     headers: {
-      Authorization: "Bearer " + data.session.access_token,
+      Authorization: authorization,
       "Content-Type": "application/json",
       Accept: "application/json",
     },

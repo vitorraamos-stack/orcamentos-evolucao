@@ -20,6 +20,7 @@ const digisacConsultationSchema = ticketReferenceSchema.extend({
 });
 const digisacBriefingStatusRequestSchema = ticketReferenceSchema.extend({
   action: z.literal("briefing_status"),
+  embedSession: z.literal(true).optional(),
 });
 export const digisacBriefingStatusSchema = z.strictObject({
   hasBriefing: z.boolean(),
@@ -27,6 +28,11 @@ export const digisacBriefingStatusSchema = z.strictObject({
   canConsult: z.boolean(),
 });
 export type DigisacBriefingStatus = z.infer<typeof digisacBriefingStatusSchema>;
+export const digisacEmbedSessionSchema = z.strictObject({
+  token: z.string().regex(/^v1\.[a-zA-Z0-9_-]+$/).max(24500),
+  actorId: z.uuid(),
+});
+export type DigisacEmbedSession = z.infer<typeof digisacEmbedSessionSchema>;
 const digisacCreationSchema = z.discriminatedUnion("action", [
   ticketReferenceSchema.extend({
     action: z.literal("prepare_create"),
@@ -35,6 +41,16 @@ const digisacCreationSchema = z.discriminatedUnion("action", [
   ticketReferenceSchema.extend({
     action: z.literal("create"),
     id: z.uuid(),
+    draft: z.record(z.string(), z.unknown()),
+  }),
+  ticketReferenceSchema.extend({
+    action: z.literal("load_draft"),
+    id: z.uuid(),
+  }),
+  ticketReferenceSchema.extend({
+    action: z.literal("save_draft"),
+    id: z.uuid(),
+    expectedRevision: briefingRevisionNumber,
     draft: z.record(z.string(), z.unknown()),
   }),
 ]);

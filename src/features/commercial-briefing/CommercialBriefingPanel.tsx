@@ -33,17 +33,18 @@ function Field({ label, id, children }: { label: string; id: string; children: R
   return <div className="min-w-0 space-y-1.5"><Label htmlFor={id}>{label}</Label>{children}</div>;
 }
 
-type PanelProps = { value: CommercialBriefingDraft } & (
+type PanelProps = { value: CommercialBriefingDraft; embedded?: boolean } & (
   | { onChange: (next: CommercialBriefingDraft) => void; readOnly?: boolean; saved?: boolean }
   | { onChange?: never; readOnly: true; saved?: never }
 );
 
 export default function CommercialBriefingPanel({
-  value, onChange, readOnly = false, saved = false,
+  value, onChange, readOnly = false, saved = false, embedded = false,
 }: PanelProps) {
   const prefix = useId();
   const [section, setSection] = useState<Section>("items");
   const [copyStatus, setCopyStatus] = useState("");
+  const [itemToRemove, setItemToRemove] = useState<string | null>(null);
   const consultation = !onChange;
   const completion = getCommercialBriefingCompletion(value);
   const total = Object.keys(completion).length;
@@ -55,6 +56,10 @@ export default function CommercialBriefingPanel({
   };
   const patchItem = (id: string, partial: Partial<CommercialBriefingItem>) =>
     patch({ items: value.items.map(item => item.id === id ? { ...item, ...partial } : item) });
+  const removeItem = (id: string) => {
+    patch({ items: value.items.filter(item => item.id !== id) });
+    setItemToRemove(null);
+  };
   const copy = async () => {
     if (!summary || !saved) return;
     try {
@@ -100,10 +105,17 @@ export default function CommercialBriefingPanel({
               {!consultation && <Button type="button" size="icon-sm" variant="ghost" disabled={readOnly}
                 aria-label={"Remover item " + (index + 1)}
                 onClick={() => {
-                  if (window.confirm("Remover este item do briefing?"))
-                    patch({ items: value.items.filter(row => row.id !== item.id) });
+                  if (embedded) setItemToRemove(item.id);
+                  else if (window.confirm("Remover este item do briefing?")) removeItem(item.id);
                 }}><Trash2 /></Button>}
             </div>
+            {itemToRemove === item.id && <div role="alert" className="space-y-2 rounded-md border p-2 text-sm">
+              <p>Remover este item do briefing?</p>
+              <div className="flex flex-wrap gap-2">
+                <Button type="button" size="sm" variant="outline" onClick={() => setItemToRemove(null)}>Manter item</Button>
+                <Button type="button" size="sm" variant="ghost" disabled={readOnly} onClick={() => removeItem(item.id)}>Remover item</Button>
+              </div>
+            </div>}
             <Field label="Produto ou serviço" id={id + "-name"}>
               <Input id={id + "-name"} maxLength={160} value={item.name} disabled={readOnly}
                 onChange={e => patchItem(item.id, { name: e.target.value })} />
