@@ -4,7 +4,7 @@ import handler from "./digisac-context-check";
 const mocks = vi.hoisted(() => ({
   auth: vi.fn(), profile: vi.fn(), access: vi.fn(),
   getContact: vi.fn(), getTicket: vi.fn(), getUser: vi.fn(),
-  readerConfig: vi.fn(), select: vi.fn(), eq: vi.fn(), is: vi.fn(), order: vi.fn(),
+  readerConfig: vi.fn(), select: vi.fn(), eq: vi.fn(), is: vi.fn(), or: vi.fn(), order: vi.fn(),
   range: vi.fn(), limit: vi.fn(), in: vi.fn(), lt: vi.fn(), actorRpc: vi.fn(),
 }));
 vi.mock("@supabase/supabase-js", () => ({
@@ -12,7 +12,7 @@ vi.mock("@supabase/supabase-js", () => ({
     if (key === "fixture-public-key") {
       mocks.readerConfig(url, key, options);
       const query = {
-        eq: mocks.eq, is: mocks.is, order: mocks.order, in: mocks.in, lt: mocks.lt, range: mocks.range,
+        eq: mocks.eq, is: mocks.is, or: mocks.or, order: mocks.order, in: mocks.in, lt: mocks.lt, range: mocks.range,
         limit: (...args: [number, { referencedTable: string }?]) => {
           const result = mocks.limit(...args);
           return args[1] ? query : result;
@@ -20,6 +20,7 @@ vi.mock("@supabase/supabase-js", () => ({
       };
       mocks.eq.mockReturnValue(query);
       mocks.is.mockReturnValue(query);
+      mocks.or.mockReturnValue(query);
       mocks.order.mockReturnValue(query);
       mocks.in.mockReturnValue(query);
       mocks.lt.mockReturnValue(query);
@@ -44,6 +45,7 @@ vi.mock("./_shared/digisac/readClient.js", async importOriginal => {
 const refs = { contactId: "c-1", ticketId: "t-1", userId: "u-1" };
 const consultation = { ...refs, action: "consult" };
 const prepareCreation = { contactId: refs.contactId, ticketId: refs.ticketId, action: "prepare_create" };
+const statusRequest = { contactId: refs.contactId, ticketId: refs.ticketId, action: "briefing_status" };
 const storedDraft = {
   saleNumber: "", clientName: "Cliente de teste", items: [], commercialNotes: "",
   artInstructions: "", artDirectionTag: null, isUrgent: false, deadlinePreset: null,
@@ -158,6 +160,51 @@ describe("Digisac briefing creation in the signed-in commercial session", () => 
   });
 });
 afterEach(() => vi.unstubAllEnvs());
+
+describe("briefing status in the Digisac sidebar", () => {
+  const match = { data: [{ id: creation.id }], error: null };
+
+  it("returns the consultant's draft status without returning draft data or managerial access", async () => {
+    mocks.profile.mockResolvedValue({ data: { role: "consultor_vendas" }, error: null });
+    mocks.limit.mockResolvedValue(match);
+    expect(await invoke(statusRequest)).toEqual({
+      status: 200, payload: { ok: true, code: "BRIEFING_STATUS",
+        status: { hasBriefing: true, hasEditableDraft: true, canConsult: false } },
+    });
+    expect(mocks.eq.mock.calls.filter(([field]) => field === "consultant_id"))
+      .toEqual([["consultant_id", "manager-fixture"], ["consultant_id", "manager-fixture"]]);
+    expect(mocks.select).toHaveBeenCalledTimes(2);
+    expect(mocks.select.mock.calls.every(([, columns]) => columns === "id")).toBe(true);
+    expect(mocks.getUser).not.toHaveBeenCalled();
+    expect(mocks.actorRpc).not.toHaveBeenCalled();
+  });
+
+  it("offers consultation to a manager when another user owns the only draft", async () => {
+    mocks.limit.mockResolvedValueOnce(match);
+    expect((await invoke(statusRequest)).payload.status).toEqual({
+      hasBriefing: true, hasEditableDraft: false, canConsult: true,
+    });
+    expect(mocks.or).toHaveBeenCalledWith("digisac_ticket_id.eq.t-1,digisac_ticket_id.is.null");
+    expect(mocks.eq).toHaveBeenCalledWith("consultant_id", "manager-fixture");
+  });
+
+  it("offers the manager the same continuation flow when they have an editable draft", async () => {
+    mocks.limit.mockResolvedValue(match);
+    expect((await invoke(statusRequest)).payload.status).toEqual({
+      hasBriefing: true, hasEditableDraft: true, canConsult: true,
+    });
+  });
+
+  it("distinguishes an empty attendance from a failed read or invalid ticket", async () => {
+    expect((await invoke(statusRequest)).payload.status).toEqual({
+      hasBriefing: false, hasEditableDraft: false, canConsult: false,
+    });
+    mocks.limit.mockResolvedValueOnce({ data: null, error: { message: "internal error" } });
+    expect((await invoke(statusRequest)).status).toBe(503);
+    mocks.getTicket.mockResolvedValueOnce({ id: "t-1", contactId: "another-contact", isOpen: true });
+    expect((await invoke(statusRequest)).status).toBe(422);
+  });
+});
 
 describe("manager-only Digisac context check", () => {
   it("returns minimized checks only, not raw data or identifiers", async () => {
@@ -289,14 +336,30 @@ describe("manager-only Digisac briefing consultation", () => {
     });
   });
 
-  it("returns only the ambiguous result when more than one briefing matches", async () => {
-    mocks.limit.mockResolvedValue({ data: [
-      { draft: storedDraft, cancelled_at: null, os_id: null },
-      { draft: { ...storedDraft, clientName: "Outro registro de teste" }, cancelled_at: null, os_id: null },
-    ], error: null });
-    expect(await invoke(consultation)).toEqual({
-      status: 200, payload: { ok: true, code: "BRIEFING_AMBIGUOUS" },
+  it("returns only the selection metadata when more than one briefing matches", async () => {
+    const otherId = "10000000-0000-4000-8000-000000000002";
+    const updatedAt = "2026-11-27T13:35:00+00:00";
+    mocks.limit.mockImplementation((count, relation) => {
+      if (relation) return undefined;
+      return Promise.resolve({ data: count === 2 ? [{ draft: storedDraft }, { draft: storedDraft }] : [
+        { id: creation.id, revision: 2, updated_at: updatedAt, cancelled_at: null, os_id: null },
+        { id: otherId, revision: 1, updated_at: updatedAt, cancelled_at: null, os_id: "internal-os-id" },
+      ], error: null });
     });
+    expect(await invoke(consultation)).toEqual({
+      status: 200, payload: { ok: true, code: "BRIEFING_AMBIGUOUS", choices: [
+        { id: creation.id, state: "draft", revision: 2, updatedAt },
+        { id: otherId, state: "linked", revision: 1, updatedAt },
+      ] },
+    });
+  });
+
+  it("scopes a selected briefing and its earlier revisions to the verified attendance", async () => {
+    await invoke({ ...consultation, briefingId: creation.id, historyBefore: 2 });
+    expect(mocks.eq).toHaveBeenCalledWith("id", creation.id);
+    expect(mocks.eq).toHaveBeenCalledWith("digisac_contact_id", refs.contactId);
+    expect(mocks.or).toHaveBeenCalledWith("digisac_ticket_id.eq.t-1,digisac_ticket_id.is.null");
+    expect(mocks.lt).toHaveBeenCalledWith("history.revision", 2);
   });
 
   it("rejects direct consultation without manager access or with an injected briefing id", async () => {
