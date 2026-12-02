@@ -8,6 +8,8 @@ import { DigisacClientError, digisacReadClientFromEnv } from "./_shared/digisac/
 
 const historyPageSize = 20;
 const historyColumns = "history:commercial_briefing_revisions(revision, occurred_at, event, actor_id, changed_fields)";
+const briefingState = (row: { cancelled_at?: string | null; os_id?: string | null }): DigisacBriefingState =>
+  row.cancelled_at ? "cancelled" : row.os_id ? "linked" : "draft";
 
 // Diagnostic and consultation are manager-only. Creation uses the commercial
 // role and runs the existing draft RPC under the authenticated user's JWT.
@@ -52,9 +54,9 @@ export default async function handler(req: any, res: any) {
     const role = profile.data?.role ?? "";
     const isManager = ["gerente", "admin"].includes(role);
     const action = "action" in refs ? refs.action : null;
-    const isCreation = action === "prepare_create" || action === "create";
-    const canCreate = isManager || ["consultor", "consultor_vendas"].includes(role);
-    if (isCreation ? !canCreate : !isManager) return reply(403, "FORBIDDEN");
+    const commercialAction = action === "briefing_status" || action === "prepare_create" || action === "create";
+    const canEdit = isManager || ["consultor", "consultor_vendas"].includes(role);
+    if (commercialAction ? !canEdit : !isManager) return reply(403, "FORBIDDEN");
     const client = digisacReadClientFromEnv();
     if ("action" in refs) {
       const [contact, ticket] = await Promise.all([
@@ -71,6 +73,28 @@ export default async function handler(req: any, res: any) {
         auth: { persistSession: false, autoRefreshToken: false },
         global: { headers: { Authorization: authorization } },
       });
+      // Legacy records may have a contact only. Never include another ticket.
+      const consultableTickets = "digisac_ticket_id.eq." + refs.ticketId + ",digisac_ticket_id.is.null";
+      if (refs.action === "briefing_status") {
+        const existing = actor.from("commercial_briefings").select("id").eq("digisac_contact_id", refs.contactId);
+        const drafts = actor.from("commercial_briefings").select("id")
+          .eq("digisac_contact_id", refs.contactId)
+          .eq("digisac_ticket_id", refs.ticketId)
+          .eq("consultant_id", auth.user.id)
+          .is("cancelled_at", null)
+          .is("os_id", null);
+        const [briefings, editable] = await Promise.all([
+          (isManager ? existing.or(consultableTickets) : existing.eq("digisac_ticket_id", refs.ticketId)
+            .eq("consultant_id", auth.user.id)).limit(1),
+          drafts.limit(1),
+        ]);
+        if (briefings.error || editable.error || !Array.isArray(briefings.data) || !Array.isArray(editable.data)) {
+          return reply(503, "SERVER_UNAVAILABLE");
+        }
+        const hasEditableDraft = editable.data.length > 0;
+        const hasBriefing = hasEditableDraft || briefings.data.length > 0;
+        return reply(200, "BRIEFING_STATUS", { status: { hasBriefing, hasEditableDraft, canConsult: isManager && hasBriefing } });
+      }
       if (refs.action === "prepare_create") {
         const offset = refs.offset ?? 0;
         const { data, error } = await actor.from("commercial_briefings")
@@ -110,8 +134,10 @@ export default async function handler(req: any, res: any) {
         .select(historyOnly ? historyColumns :
           `draft, revision, cancelled_at, os_id, saves:commercial_briefing_revisions(occurred_at, actor_id), ${historyColumns}`)
         .eq("digisac_contact_id", refs.contactId)
+        .or(consultableTickets)
         .order("revision", { ascending: false, referencedTable: "history" })
         .limit(historyPageSize + 1, { referencedTable: "history" });
+      if (refs.briefingId) consultation = consultation.eq("id", refs.briefingId);
       if (historyOnly) {
         consultation = consultation.lt("history.revision", refs.historyBefore);
       } else {
@@ -123,7 +149,21 @@ export default async function handler(req: any, res: any) {
       const { data, error } = await consultation.limit(2);
       if (error || !Array.isArray(data)) return reply(503, "SERVER_UNAVAILABLE");
       if (data.length === 0) return reply(200, "BRIEFING_NOT_FOUND");
-      if (data.length > 1) return reply(200, "BRIEFING_AMBIGUOUS");
+      if (data.length > 1) {
+        if (historyOnly) return reply(200, "BRIEFING_AMBIGUOUS");
+        const choices = await actor.from("commercial_briefings").select("id, revision, updated_at, cancelled_at, os_id")
+          .eq("digisac_contact_id", refs.contactId)
+          .or(consultableTickets)
+          .order("updated_at", { ascending: false })
+          .order("id", { ascending: true })
+          .limit(1000);
+        if (choices.error || !Array.isArray(choices.data)) return reply(503, "SERVER_UNAVAILABLE");
+        return reply(200, "BRIEFING_AMBIGUOUS", {
+          choices: choices.data.map(row => ({
+            id: row.id, state: briefingState(row), revision: row.revision, updatedAt: row.updated_at,
+          })),
+        });
+      }
       const row = data[0] as {
         draft?: unknown;
         revision?: number;
@@ -159,7 +199,7 @@ export default async function handler(req: any, res: any) {
       };
       if (historyOnly) return reply(200, "BRIEFING_HISTORY", { history });
 
-      const state: DigisacBriefingState = row.cancelled_at ? "cancelled" : row.os_id ? "linked" : "draft";
+      const state = briefingState(row);
       return reply(200, "BRIEFING_FOUND", {
         briefing: { draft: row.draft, state },
         revision: row.revision,

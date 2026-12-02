@@ -93,14 +93,18 @@ async function readEditableDraft(id: string, refs: DigisacTicketReference, actor
   return row;
 }
 
-function DigisacDraftWorkspace({ refs, actorId }: { refs: DigisacTicketReference; actorId: string }) {
+function DigisacDraftWorkspace({ refs, actorId, startNew }: {
+  refs: DigisacTicketReference;
+  actorId: string;
+  startNew: boolean;
+}) {
   const [validationAttempt, setValidationAttempt] = useState(0);
   const [offset, setOffset] = useState(0);
   const [page, setPage] = useState<DraftPage | null>(null);
   const [selected, setSelected] = useState<PersistedCommercialBriefing | null>(null);
   const [opening, setOpening] = useState(false);
   const [openingError, setOpeningError] = useState("");
-  const [creating, setCreating] = useState(false);
+  const [creating, setCreating] = useState(startNew);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -193,7 +197,10 @@ function DigisacDraftWorkspace({ refs, actorId }: { refs: DigisacTicketReference
   </div>;
 }
 
-export default function DigisacBriefingWorkspace({ refs }: { refs: DigisacTicketReference | null }) {
+export default function DigisacBriefingWorkspace({ refs, startNew = false }: {
+  refs: DigisacTicketReference | null;
+  startNew?: boolean;
+}) {
   const [actorId, setActorId] = useState<string | null | undefined>(undefined);
   useEffect(() => {
     const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, session) => {
@@ -206,7 +213,7 @@ export default function DigisacBriefingWorkspace({ refs }: { refs: DigisacTicket
     <h1 className="text-xl font-semibold">Briefing Comercial</h1>
     {!refs ? <p role="alert" className="text-sm">{messages.INVALID_CONTEXT}</p>
       : actorId === undefined ? <p role="status" className="text-sm">Verificando sessão do EvoluSystem…</p>
-      : actorId ? <DigisacDraftWorkspace key={actorId} actorId={actorId} refs={refs} />
+      : actorId ? <DigisacDraftWorkspace key={actorId} actorId={actorId} refs={refs} startNew={startNew} />
       : <div className="space-y-2">
         <p className="text-sm">Entre com sua conta do EvoluSystem e volte a esta aba para abrir o briefing.</p>
         <a href="/login" target="_blank" rel="noopener noreferrer" className="text-sm underline">Entrar no EvoluSystem</a>

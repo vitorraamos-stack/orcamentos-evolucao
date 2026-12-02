@@ -2,7 +2,7 @@ import { z } from "zod";
 
 // The three values passed by Digisac are untrusted references, NOT identity.
 const reference = z.string().regex(/^[a-zA-Z0-9_-]{1,200}$/);
-const ticketReferenceSchema = z.object({
+export const ticketReferenceSchema = z.object({
   contactId: reference,
   ticketId: reference,
 }).strict();
@@ -12,10 +12,21 @@ export const digisacContextSchema = ticketReferenceSchema.extend({
 });
 export type DigisacContext = z.infer<typeof digisacContextSchema>;
 const briefingRevisionNumber = z.number().int().positive().max(2147483647);
-const digisacConsultationSchema = digisacContextSchema.extend({
+const digisacConsultationSchema = ticketReferenceSchema.extend({
   action: z.literal("consult"),
+  userId: reference.optional(),
+  briefingId: z.uuid().optional(),
   historyBefore: briefingRevisionNumber.optional(),
 });
+const digisacBriefingStatusRequestSchema = ticketReferenceSchema.extend({
+  action: z.literal("briefing_status"),
+});
+export const digisacBriefingStatusSchema = z.strictObject({
+  hasBriefing: z.boolean(),
+  hasEditableDraft: z.boolean(),
+  canConsult: z.boolean(),
+});
+export type DigisacBriefingStatus = z.infer<typeof digisacBriefingStatusSchema>;
 const digisacCreationSchema = z.discriminatedUnion("action", [
   ticketReferenceSchema.extend({
     action: z.literal("prepare_create"),
@@ -32,10 +43,18 @@ export const digisacDraftListSchema = z.array(z.object({
   client_name: z.string().nullable(),
   updated_at: z.string(),
 }));
-export const digisacRequestSchema = z.union([digisacContextSchema, digisacConsultationSchema, digisacCreationSchema]);
+export const digisacRequestSchema = z.union([
+  digisacContextSchema, digisacBriefingStatusRequestSchema, digisacConsultationSchema, digisacCreationSchema,
+]);
 export type DigisacRequest = z.infer<typeof digisacRequestSchema>;
 export const digisacBriefingStates = ["draft", "linked", "cancelled"] as const;
 export type DigisacBriefingState = typeof digisacBriefingStates[number];
+export const digisacConsultationChoicesSchema = z.array(z.object({
+  id: z.uuid(),
+  state: z.enum(digisacBriefingStates),
+  revision: briefingRevisionNumber,
+  updatedAt: z.iso.datetime({ offset: true }),
+}));
 export const digisacBriefingChangedFieldsSchema = z.array(z.enum([
   "saleNumber", "clientName", "commercialNotes", "artInstructions", "artDirectionTag",
   "isUrgent", "deadlinePreset", "deliveryDate", "logisticType", "address",

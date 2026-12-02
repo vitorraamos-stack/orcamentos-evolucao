@@ -1,11 +1,11 @@
-import { Fragment, useEffect, useId, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useId, useRef, useState } from "react";
 import { z } from "zod";
 import { Button, buttonVariants } from "@/components/ui/button";
 import {
-  canConsultDigisacBriefing, contextChecks, contextDiagnosticSchema,
-  digisacBriefingHistorySchema, digisacBriefingStates, digisacContextSchema,
+  contextChecks, contextDiagnosticSchema, digisacBriefingStatusSchema, ticketReferenceSchema,
+  digisacBriefingHistorySchema, digisacBriefingStates, digisacConsultationChoicesSchema, digisacContextSchema,
   readBriefingAuthorName, readDigisacContext, readDigisacTicketReference,
-  type ContextDiagnostic, type DigisacBriefingChangedField, type DigisacBriefingHistory,
+  type ContextDiagnostic, type DigisacBriefingChangedField, type DigisacBriefingHistory, type DigisacBriefingStatus,
   type DigisacContext, type DigisacTicketReference,
 } from "@shared/digisac/context";
 import CommercialBriefingPanel from "./CommercialBriefingPanel";
@@ -30,11 +30,27 @@ const requestMessage = "evolusystem:digisac-context-request";
 const popupTimeout = 45000;
 const consultationFragment = "#consultar?";
 const creationFragment = "#criar?";
-type DiagnosticResult = { checks: ContextDiagnostic } | { code: string };
+const sessionOperationSchema = z.discriminatedUnion("operation", [
+  z.object({ operation: z.literal("status"), refs: ticketReferenceSchema }),
+  z.object({ operation: z.literal("diagnostic"), refs: digisacContextSchema }),
+]);
+type SessionOperation = z.infer<typeof sessionOperationSchema>;
+const sessionResultSchema = z.union([
+  z.object({ status: digisacBriefingStatusSchema }),
+  z.object({ checks: contextDiagnosticSchema }),
+  z.object({ code: z.string() }),
+]);
+type SessionResult = z.infer<typeof sessionResultSchema>;
 
-async function runDiagnostic(refs: DigisacContext, signal: AbortSignal): Promise<DiagnosticResult> {
+async function runSessionOperation(operation: SessionOperation, signal: AbortSignal): Promise<SessionResult> {
   try {
-    const { ok, body } = await requestDigisacContext(refs, signal);
+    if (operation.operation === "status") {
+      const { ok, body } = await requestDigisacContext({ ...operation.refs, action: "briefing_status" }, signal);
+      const parsed = digisacBriefingStatusSchema.safeParse(body?.status);
+      return ok && body?.code === "BRIEFING_STATUS" && parsed.success
+        ? { status: parsed.data } : { code: readErrorCode(body?.code) };
+    }
+    const { ok, body } = await requestDigisacContext(operation.refs, signal);
     const parsed = contextDiagnosticSchema.safeParse(body?.checks);
     if (ok && body?.code === "CONTEXT_INSPECTED" && parsed.success) {
       return { checks: parsed.data };
@@ -71,14 +87,20 @@ type ConsultationResult =
     history: DigisacBriefingHistory | null;
   }
   | { kind: "none" | "multiple" }
+  | { kind: "choices"; choices: z.infer<typeof digisacConsultationChoicesSchema> }
   | { kind: "error"; message: string };
+type ConsultationReference = DigisacTicketReference & { briefingId?: string };
 
-async function consultBriefing(refs: DigisacContext, signal: AbortSignal): Promise<ConsultationResult> {
+async function consultBriefing(refs: ConsultationReference, signal: AbortSignal): Promise<ConsultationResult> {
   try {
     const { ok, body } = await requestDigisacContext({ ...refs, action: "consult" }, signal);
     if (!ok) return { kind: "error", message: messages[readErrorCode(body?.code)] };
     if (body?.code === "BRIEFING_NOT_FOUND") return { kind: "none" };
-    if (body?.code === "BRIEFING_AMBIGUOUS") return { kind: "multiple" };
+    if (body?.code === "BRIEFING_AMBIGUOUS") {
+      const choices = digisacConsultationChoicesSchema.safeParse(body.choices);
+      return choices.success && choices.data.length > 0
+        ? { kind: "choices", choices: choices.data } : { kind: "multiple" };
+    }
     const parsed = briefingSchema.safeParse(body?.briefing);
     const revision = briefingRevisionSchema.safeParse(body?.revision);
     if (body?.code === "BRIEFING_FOUND" && parsed.success && revision.success) {
@@ -135,7 +157,7 @@ export function RevisionChangeDetails({ entry }: { entry: DigisacBriefingHistory
   </div>;
 }
 
-function BriefingRevisionHistory({ initial, refs }: { initial: DigisacBriefingHistory | null; refs?: DigisacContext }) {
+function BriefingRevisionHistory({ initial, refs }: { initial: DigisacBriefingHistory | null; refs?: ConsultationReference }) {
   const [history, setHistory] = useState(initial);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(false);
@@ -222,7 +244,11 @@ function BriefingRevisionHistory({ initial, refs }: { initial: DigisacBriefingHi
   </section>;
 }
 
-export function BriefingConsultationResult({ result, refs }: { result: ConsultationResult; refs?: DigisacContext }) {
+export function BriefingConsultationResult({ result, refs, onSelect }: {
+  result: ConsultationResult;
+  refs?: ConsultationReference;
+  onSelect?: (id: string) => void;
+}) {
   switch (result.kind) {
     case "error":
       return <p role="alert" className="text-sm text-destructive">{result.message}</p>;
@@ -230,6 +256,17 @@ export function BriefingConsultationResult({ result, refs }: { result: Consultat
       return <p role="status" className="text-sm">Nenhum briefing encontrado para este contato.</p>;
     case "multiple":
       return <p role="status" className="text-sm">Mais de um briefing encontrado para este contato. Nenhum foi aberto.</p>;
+    case "choices":
+      return <section className="space-y-2" aria-label="Briefings do atendimento">
+        <h2 className="text-base font-semibold">Escolha o briefing para consultar</h2>
+        {result.choices.map(choice => <Button key={choice.id} type="button" variant="outline"
+          className="h-auto w-full flex-col items-start whitespace-normal p-3" onClick={() => onSelect?.(choice.id)}>
+          <span>{briefingStateLabels[choice.state]} · Revisão {choice.revision}</span>
+          <span className="text-xs font-normal text-muted-foreground">
+            {briefingSaveTimeFormat.format(new Date(choice.updatedAt))}
+          </span>
+        </Button>)}
+      </section>;
     case "found":
       return <section className="space-y-4" aria-label="Briefing encontrado">
         <div role="status" className="flex flex-wrap justify-between gap-2 rounded-lg border p-3 text-sm">
@@ -252,35 +289,50 @@ export function BriefingConsultationResult({ result, refs }: { result: Consultat
   }
 }
 
-function BriefingConsultation({ refs }: { refs: DigisacContext | null }) {
+function BriefingConsultation({ refs }: { refs: DigisacTicketReference | null }) {
   const [result, setResult] = useState<ConsultationResult | null>(null);
+  const [briefingId, setBriefingId] = useState<string>();
+  const [attempt, setAttempt] = useState(0);
   useEffect(() => {
     if (!refs) return;
     const controller = new AbortController();
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(requestTimeout)]);
-    void consultBriefing(refs, signal).then(outcome => {
+    void consultBriefing({ ...refs, briefingId }, signal).then(outcome => {
       if (!controller.signal.aborted) setResult(outcome);
     });
     return () => controller.abort();
-  }, [refs]);
+  }, [refs, briefingId, attempt]);
+
+  const select = (id?: string) => {
+    setResult(null);
+    setBriefingId(id);
+  };
 
   return <main className="mx-auto min-h-screen w-full max-w-xl space-y-4 bg-background p-4 text-foreground">
     <header>
       <h1 className="text-xl font-semibold">Briefing Comercial</h1>
       <p className="text-sm text-muted-foreground">Consulta pelo Digisac · Somente leitura</p>
     </header>
+    {briefingId && <Button type="button" variant="outline" onClick={() => select()}>Voltar à lista</Button>}
     {!refs ? <p role="alert" className="text-sm">{messages.INVALID_CONTEXT}</p>
-      : result ? <BriefingConsultationResult result={result} refs={refs} />
-      : <p role="status" className="text-sm">Consultando briefing…</p>}
+      : result ? <BriefingConsultationResult result={result} refs={{ ...refs, briefingId }} onSelect={select} />
+        : <p role="status" className="text-sm">Consultando briefing…</p>}
+    {result?.kind === "error" && <div className="flex flex-wrap items-center gap-3">
+      <Button type="button" variant="outline" onClick={() => {
+        setResult(null);
+        setAttempt(current => current + 1);
+      }}>Tentar novamente</Button>
+      <a href="/login" target="_blank" rel="noopener noreferrer" className="text-sm underline">Entrar no EvoluSystem</a>
+    </div>}
   </main>;
 }
 
-function briefingHref(fragment: string, refs: DigisacTicketReference | DigisacContext) {
+function briefingHref(fragment: string, refs: DigisacTicketReference, startNew = false) {
   const params = new URLSearchParams({
     contact_id: refs.contactId,
     ticket_id: refs.ticketId,
   });
-  if ("userId" in refs) params.set("user_id", refs.userId);
+  if (startNew) params.set("novo", "1");
   return window.location.pathname + fragment + params.toString();
 }
 
@@ -296,13 +348,13 @@ function DiagnosticSessionWindow({ nonce }: { nonce: string }) {
     const receive = (event: MessageEvent) => {
       if (event.origin !== origin || event.source !== opener ||
           event.data?.type !== requestMessage || event.data?.nonce !== nonce) return;
-      const parsed = digisacContextSchema.safeParse(event.data.refs);
+      const parsed = sessionOperationSchema.safeParse(event.data.operation);
       if (!parsed.success) return;
       window.removeEventListener("message", receive);
       const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(requestTimeout)]);
-      void runDiagnostic(parsed.data, signal).then(result => {
+      void runSessionOperation(parsed.data, signal).then(result => {
         if (controller.signal.aborted) return;
-        // Only diagnostic booleans or a known error code reach the opening panel.
+        // Only status/diagnostic booleans or a known error code reach the opening panel.
         opener.postMessage({ type: resultMessage, nonce, result }, origin);
         setFinished(true);
       });
@@ -318,43 +370,41 @@ function DiagnosticSessionWindow({ nonce }: { nonce: string }) {
   return <main className="mx-auto max-w-lg space-y-2 p-4">
     <h1 className="text-lg font-semibold">Briefing Comercial</h1>
     <p role="status" className="text-sm">
-      {!connected ? "Volte ao Digisac e reabra o diagnóstico pelo painel."
+      {!connected ? "Volte ao Digisac e reabra o Briefing Comercial pelo atendimento."
         : finished ? "Volte ao painel do Digisac para ver o resultado."
-        : "Validando com a sessão do EvoluSystem…"}
+        : "Verificando com a sessão do EvoluSystem…"}
     </p>
   </main>;
 }
 
-function DiagnosticPanel({ refs, ticketRefs, inFrame }: {
-  refs: DigisacContext | null;
-  ticketRefs: DigisacTicketReference | null;
-  inFrame: boolean;
-}) {
-  const [checks, setChecks] = useState<ContextDiagnostic | null>(null);
-  const [error, setError] = useState("");
+function useSessionOperation() {
+  const [result, setResult] = useState<SessionResult | null>(null);
   const [busy, setBusy] = useState(false);
   const cancel = useRef<(() => void) | null>(null);
-  useEffect(() => () => cancel.current?.(), []);
-
-  const finish = (result: DiagnosticResult) => {
+  useEffect(() => () => {
     cancel.current?.();
     cancel.current = null;
-    setBusy(false);
-    if ("checks" in result) setChecks(result.checks);
-    else setError(messages[result.code]);
-  };
+  }, []);
 
-  const check = async () => {
-    if (!refs || cancel.current) return;
+  const run = useCallback((operation: SessionOperation, usePopup: boolean) => {
+    cancel.current?.();
     setBusy(true);
-    setError("");
-    setChecks(null);
+    setResult(null);
 
-    if (!inFrame) {
+    const finish = (outcome: SessionResult) => {
+      cancel.current?.();
+      cancel.current = null;
+      setBusy(false);
+      setResult(outcome);
+    };
+
+    if (!usePopup) {
       const controller = new AbortController();
       cancel.current = () => controller.abort();
-      const result = await runDiagnostic(refs, AbortSignal.any([controller.signal, AbortSignal.timeout(requestTimeout)]));
-      if (!controller.signal.aborted) finish(result);
+      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(requestTimeout)]);
+      void runSessionOperation(operation, signal).then(outcome => {
+        if (!controller.signal.aborted) finish(outcome);
+      });
       return;
     }
 
@@ -364,8 +414,7 @@ function DiagnosticPanel({ refs, ticketRefs, inFrame }: {
     popupUrl.hash = "sessao=" + nonce;
     const popup = window.open(popupUrl, "_blank", "popup,width=480,height=320");
     if (!popup) {
-      setBusy(false);
-      setError("O navegador bloqueou a janela de validação. Permita a abertura ou use o diagnóstico em nova aba.");
+      finish({ code: "POPUP_BLOCKED" });
       return;
     }
 
@@ -373,12 +422,16 @@ function DiagnosticPanel({ refs, ticketRefs, inFrame }: {
       if (event.origin !== window.location.origin || event.source !== popup ||
           event.data?.nonce !== nonce) return;
       if (event.data?.type === readyMessage) {
-        popup.postMessage({ type: requestMessage, nonce, refs }, window.location.origin);
+        popup.postMessage({ type: requestMessage, nonce, operation }, window.location.origin);
         return;
       }
       if (event.data?.type !== resultMessage) return;
-      const parsed = contextDiagnosticSchema.safeParse(event.data.result?.checks);
-      finish(parsed.success ? { checks: parsed.data } : { code: readErrorCode(event.data.result?.code) });
+      const parsed = sessionResultSchema.safeParse(event.data.result);
+      if (!parsed.success) finish({ code: "SERVER_UNAVAILABLE" });
+      else if ("code" in parsed.data) finish({ code: readErrorCode(parsed.data.code) });
+      else if ((operation.operation === "status" && "status" in parsed.data) ||
+               (operation.operation === "diagnostic" && "checks" in parsed.data)) finish(parsed.data);
+      else finish({ code: "SERVER_UNAVAILABLE" });
     };
     window.addEventListener("message", receive);
     const deadline = window.setTimeout(() => finish({ code: "SERVER_UNAVAILABLE" }), popupTimeout);
@@ -391,65 +444,127 @@ function DiagnosticPanel({ refs, ticketRefs, inFrame }: {
       window.clearInterval(checkClosed);
       popup.close();
     };
-  };
+  }, []);
+  return { result, busy, run };
+}
 
-  return <main className="mx-auto w-full max-w-lg min-h-screen min-w-0 space-y-4 bg-background p-4 text-foreground">
-    <header className="space-y-1">
-      <h1 className="text-lg font-semibold">Briefing Comercial</h1>
-      <p className="text-xs text-muted-foreground">EvoluSystem · Atendimento Digisac</p>
-    </header>
-    {ticketRefs && <a
-      href={briefingHref(creationFragment, ticketRefs)} target="_blank" rel="noopener noreferrer"
-      className={buttonVariants({ className: "w-full" })}>
-      Abrir briefing no EvoluSystem
-    </a>}
-    <section className="space-y-2 rounded-lg border p-3">
-      <h2 className="text-sm font-semibold">Diagnóstico e consulta — gerência</h2>
-      <p className="text-xs text-muted-foreground">Painel somente leitura. O formulário abre em outra aba do EvoluSystem.</p>
+function TechnicalDetails({ refs, inFrame }: { refs: DigisacContext | null; inFrame: boolean }) {
+  const diagnostic = useSessionOperation();
+  const checks: ContextDiagnostic | null = diagnostic.result && "checks" in diagnostic.result
+    ? diagnostic.result.checks : null;
+  const error = diagnostic.result && "code" in diagnostic.result ? messages[diagnostic.result.code] : null;
+
+  return <details className="rounded-lg border bg-card">
+    <summary className="cursor-pointer rounded-lg px-4 py-3 text-sm font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+      Detalhes técnicos
+    </summary>
+    <div className="space-y-3 border-t p-4">
+      <p className="text-xs text-muted-foreground">A validação abaixo está disponível para a gerência.</p>
       <p className="text-sm">{inFrame ? "Aberto em iframe" : "Aberto em nova aba"}</p>
       <p role="status" className={refs ? "text-sm text-emerald-600" : "text-sm text-destructive"}>
         {refs ? "Três identificadores recebidos." : "Referências incompletas ou inválidas. Abra pelo menu do atendimento Digisac."}
       </p>
-      <Button type="button" variant="outline" className="w-full" disabled={!refs || busy} onClick={() => void check()}>
-        {busy ? "Verificando..." : "Validar contexto do atendimento"}
+      <Button type="button" variant="outline" className="w-full" disabled={!refs || diagnostic.busy}
+        onClick={() => refs && diagnostic.run({ operation: "diagnostic", refs }, inFrame)}>
+        {diagnostic.busy ? "Verificando…" : "Validar contexto do atendimento"}
       </Button>
       {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
-    </section>
-    {checks && <section className="space-y-2 rounded-lg border p-3" aria-label="Resultado do diagnóstico">
-      <h2 className="text-sm font-semibold">Resultado</h2>
-      {contextChecks.map(key => <div key={key} className="flex flex-wrap justify-between gap-1 text-xs">
-        <span>{labels[key]}</span>
-        <span className={checks[key] === true ? "text-emerald-600" : checks[key] === false ? "text-destructive" : "text-muted-foreground"}>
-          {checks[key] === true ? "Sim" : checks[key] === false ? "Não" : "Não identificado"}
-        </span>
-      </div>)}
-      <p className="text-xs text-muted-foreground">A comparação de e-mails é informativa.</p>
-      {refs && canConsultDigisacBriefing(checks) && <a
-        href={briefingHref(consultationFragment, refs)} target="_blank" rel="noopener noreferrer"
-        className={buttonVariants({ className: "w-full" })}>
-        Consultar briefing
-      </a>}
-    </section>}
-    <div className="space-y-2 text-xs">
-      <a href="/login" target="_blank" rel="noopener noreferrer" className="block underline">Entrar no EvoluSystem em uma aba própria</a>
-      {inFrame && refs && <a href={window.location.href} target="_blank" rel="noopener noreferrer" className="block underline">Abrir este diagnóstico em nova aba</a>}
+      {checks && <div className="space-y-2" aria-label="Resultado do diagnóstico">
+        {contextChecks.map(key => <div key={key} className="flex flex-wrap justify-between gap-1 text-xs">
+          <span>{labels[key]}</span>
+          <span className={checks[key] === true ? "text-emerald-600" : checks[key] === false ? "text-destructive" : "text-muted-foreground"}>
+            {checks[key] === true ? "Sim" : checks[key] === false ? "Não" : "Não identificado"}
+          </span>
+        </div>)}
+      </div>}
     </div>
+  </details>;
+}
+
+export function BriefingStatusActions({ status, refs }: { status: DigisacBriefingStatus; refs: DigisacTicketReference }) {
+  const title = status.hasEditableDraft ? "Rascunho salvo"
+    : status.hasBriefing ? "Briefing encontrado" : "Nenhum briefing iniciado";
+  const description = status.hasEditableDraft ? "Retome o preenchimento deste atendimento."
+    : status.hasBriefing ? "Você pode iniciar um novo rascunho." : "Crie o briefing com o contato e o chamado já preenchidos.";
+
+  return <>
+    <div role="status" className="space-y-1">
+      <h2 className="text-base font-semibold">{title}</h2>
+      <p className="text-sm text-muted-foreground">{description}</p>
+    </div>
+    <div className="grid gap-2">
+      <a href={briefingHref(creationFragment, refs, !status.hasEditableDraft)} target="_blank" rel="noopener noreferrer"
+        className={buttonVariants({ className: "w-full" })}>
+        {status.hasEditableDraft ? "Continuar briefing" : "Criar briefing"}
+      </a>
+      {status.canConsult && <a href={briefingHref(consultationFragment, refs)} target="_blank" rel="noopener noreferrer"
+        className={buttonVariants({ variant: "outline", className: "w-full" })}>Consultar briefing</a>}
+    </div>
+  </>;
+}
+
+const sidebarErrors: Record<string, string> = {
+  UNAUTHENTICATED: "Entre no EvoluSystem para verificar o briefing deste atendimento.",
+  FORBIDDEN: "Seu perfil precisa de acesso comercial ao Hub OS.",
+  CONTEXT_NOT_VERIFIED: "Confira se este atendimento ainda está aberto no Digisac.",
+  POPUP_BLOCKED: messages.POPUP_BLOCKED,
+};
+
+function BriefingSidebar({ refs, ticketRefs, inFrame }: {
+  refs: DigisacContext | null;
+  ticketRefs: DigisacTicketReference | null;
+  inFrame: boolean;
+}) {
+  const { busy, result, run } = useSessionOperation();
+  useEffect(() => {
+    if (ticketRefs) run({ operation: "status", refs: ticketRefs }, false);
+  }, [ticketRefs, run]);
+
+  const status = result && "status" in result ? result.status : null;
+  const code = result && "code" in result ? result.code : null;
+  const useSession = code === "UNAUTHENTICATED" && inFrame;
+  const panelUrl = window.location.pathname + window.location.search;
+
+  return <main className="mx-auto min-h-screen w-full min-w-0 max-w-lg space-y-4 bg-background p-4 text-foreground">
+    <h1 className="text-lg font-semibold">Briefing Comercial</h1>
+    <section aria-label="Briefing deste atendimento" aria-busy={busy} className="space-y-4 rounded-lg border bg-card p-4">
+      {!ticketRefs ? <p role="alert" className="text-sm">Abra o Briefing Comercial dentro de um atendimento no Digisac.</p>
+        : status ? <BriefingStatusActions status={status} refs={ticketRefs} />
+          : code ? <p role={useSession ? "status" : "alert"} className="text-sm">
+            {useSession ? "Use sua sessão do EvoluSystem para verificar o briefing deste atendimento."
+              : sidebarErrors[code] ?? "Não foi possível verificar o briefing deste atendimento."}
+          </p>
+            : <p role="status" className="text-sm text-muted-foreground">Verificando briefing…</p>}
+      {ticketRefs && (status || code) && <Button type="button" disabled={busy}
+        variant={useSession ? "default" : status ? "ghost" : "outline"}
+        className={status ? "h-auto p-0 text-muted-foreground hover:bg-transparent hover:underline" : "w-full"}
+        onClick={() => run({ operation: "status", refs: ticketRefs }, inFrame)}>
+        {status ? "Atualizar status" : useSession ? "Verificar briefing" : "Tentar novamente"}
+      </Button>}
+      {code === "UNAUTHENTICATED" && <a href="/login" target="_blank" rel="noopener noreferrer"
+        className="block text-sm underline underline-offset-4">Entrar no EvoluSystem</a>}
+      {inFrame && code && <a href={panelUrl} target="_blank" rel="noopener noreferrer"
+        className="block text-sm underline underline-offset-4">Abrir painel em nova aba</a>}
+    </section>
+    <TechnicalDetails refs={refs} inFrame={inFrame} />
   </main>;
 }
 
 export default function DigisacContextPilot() {
   const [refs] = useState(() => readDigisacContext(window.location.search));
   const [ticketRefs] = useState(() => readDigisacTicketReference(window.location.search));
-  const [creation] = useState(() => window.location.hash.startsWith(creationFragment)
-    ? { refs: readDigisacTicketReference(window.location.hash.slice(creationFragment.length)) }
-    : null);
+  const [creation] = useState(() => {
+    if (!window.location.hash.startsWith(creationFragment)) return null;
+    const search = window.location.hash.slice(creationFragment.length);
+    return { refs: readDigisacTicketReference(search), startNew: new URLSearchParams(search).get("novo") === "1" };
+  });
   const [consultation] = useState(() => window.location.hash.startsWith(consultationFragment)
-    ? { refs: readDigisacContext(window.location.hash.slice(consultationFragment.length)) }
+    ? { refs: readDigisacTicketReference(window.location.hash.slice(consultationFragment.length)) }
     : null);
   const inFrame = window.top !== window.self;
   const nonce = /^#sessao=([0-9a-f-]{36})$/.exec(window.location.hash)?.[1];
   if (!inFrame && nonce) return <DiagnosticSessionWindow nonce={nonce} />;
   if (!inFrame && consultation) return <BriefingConsultation refs={consultation.refs} />;
-  if (!inFrame && creation) return <DigisacBriefingWorkspace refs={creation.refs} />;
-  return <DiagnosticPanel refs={refs} ticketRefs={ticketRefs} inFrame={inFrame} />;
+  if (!inFrame && creation) return <DigisacBriefingWorkspace refs={creation.refs} startNew={creation.startNew} />;
+  return <BriefingSidebar refs={refs} ticketRefs={ticketRefs} inFrame={inFrame} />;
 }

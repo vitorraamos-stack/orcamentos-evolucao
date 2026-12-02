@@ -1,7 +1,7 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { emptyCommercialBriefing, emptyCommercialBriefingItem } from "./commercialBriefingDomain";
-import DigisacContextPilot, { BriefingConsultationResult, RevisionChangeDetails } from "./DigisacContextPilot";
+import DigisacContextPilot, { BriefingConsultationResult, BriefingStatusActions, RevisionChangeDetails } from "./DigisacContextPilot";
 
 vi.mock("@/lib/supabase", () => ({ supabase: {} }));
 afterEach(() => vi.unstubAllGlobals());
@@ -16,12 +16,28 @@ function setPage({ hash = "", search = "", embedded = false } = {}) {
 }
 
 describe("briefing entry from the Digisac panel", () => {
-  it("opens a new tab with contact and ticket references only", () => {
+  it("checks status on opening and keeps validation inside collapsed technical details", () => {
     setPage({ search: "?contact_id=c-1&ticket_id=t-1&user_id=u-1", embedded: true });
     const html = renderToStaticMarkup(<DigisacContextPilot />);
-    expect(html).toContain('href="/integracoes/digisac/briefing#criar?contact_id=c-1&amp;ticket_id=t-1" target="_blank" rel="noopener noreferrer"');
-    expect(html).toContain("Abrir briefing no EvoluSystem");
+    expect(html).toContain("Verificando briefing…");
+    expect(html).toMatch(/<details[^>]*><summary[^>]*>Detalhes técnicos<\/summary>.*Validar contexto do atendimento.*<\/details>/);
+    expect(html).not.toContain("Nenhum briefing iniciado");
     expect(html).not.toContain("Salvar briefing");
+  });
+
+  it.each([
+    [{ hasBriefing: false, hasEditableDraft: false, canConsult: false }, "Nenhum briefing iniciado", "Criar briefing"],
+    [{ hasBriefing: true, hasEditableDraft: true, canConsult: false }, "Rascunho salvo", "Continuar briefing"],
+    [{ hasBriefing: true, hasEditableDraft: false, canConsult: true }, "Briefing encontrado", "Criar briefing"],
+    [{ hasBriefing: true, hasEditableDraft: true, canConsult: true }, "Rascunho salvo", "Continuar briefing"],
+  ] as const)("shows the matching primary action and independent optional consultation for %j", (status, title, action) => {
+    setPage({ embedded: true });
+    const html = renderToStaticMarkup(<BriefingStatusActions status={status} refs={{ contactId: "c-1", ticketId: "t-1" }} />);
+    expect(html).toContain(title);
+    expect(html).toContain(action);
+    expect(html).toContain('href="/integracoes/digisac/briefing#criar?contact_id=c-1&amp;ticket_id=t-1'
+      + (status.hasEditableDraft ? "" : "&amp;novo=1") + '" target="_blank" rel="noopener noreferrer"');
+    expect(html.includes("Consultar briefing")).toBe(status.canConsult);
   });
 
   it("only opens the creation route in a top-level tab", () => {

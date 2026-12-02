@@ -15,6 +15,7 @@ export const messages: Record<string, string> = {
   DIGISAC_UNAVAILABLE: "Não foi possível ler uma das respostas do Digisac.",
   SERVER_CONFIG: "Configuração do servidor indisponível.",
   SERVER_UNAVAILABLE: "Não foi possível concluir a operação.",
+  POPUP_BLOCKED: "O navegador bloqueou a janela do EvoluSystem. Permita a abertura ou use o painel em nova aba.",
   SESSION_CHANGED: "Sua sessão do EvoluSystem mudou. Reabra o formulário com a conta atual.",
   BRIEFING_INVALID: "Revise os dados do briefing antes de salvar.",
 };
